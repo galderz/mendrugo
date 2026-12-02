@@ -10,12 +10,32 @@
 # so optional dependency jars should no longer be needed.
 #
 # Usage:
-#   ./build-libjvm.sh
+#   ./build-libjvm.sh [--debug-symbols]
+#
+#   --debug-symbols  add -g -H:-DeleteLocalSymbols (DWARF debug info + local
+#                    symbols) for profiling. Slower build, larger output.
 #
 # After building, test with:
 #   ./verify-quarkus.sh
 #
-set -ex
+set -e
+
+# ──────────────────────────────────────────────────────────────────────
+# Options
+#   --debug-symbols  build with DWARF debug info (-g) and keep local
+#                    symbols (-H:-DeleteLocalSymbols), needed for profiling
+#                    (perf --call-graph=dwarf, symbolized stacks).
+# ──────────────────────────────────────────────────────────────────────
+DEBUG_ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --debug-symbols) DEBUG_ARGS=(-g -H:-DeleteLocalSymbols) ;;
+        -h|--help) sed -n '3,/^set -e$/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "Unknown option: $arg (supported: --debug-symbols)" >&2; exit 1 ;;
+    esac
+done
+
+set -x
 
 BOOT_DIR="getting-started/target/quarkus-app/lib/boot"
 MAIN_DIR="getting-started/target/quarkus-app/lib/main"
@@ -202,6 +222,7 @@ INIT_RUN_ARG=$(IFS=,; echo "${INIT_RUN[*]}")
 source "$(dirname "$0")/build-summary.sh"
 
 ${GRAALVM_HOME}/bin/native-image --macro:jvm-library \
+    "${DEBUG_ARGS[@]}" \
     -J-Djava.util.logging.manager=org.jboss.logmanager.LogManager \
     -H:Preserve=package=sun.misc \
     -H:-AssertInitializationSpecifiedForAllClasses \
