@@ -19,8 +19,17 @@ so anyone can run it again with one command.
   explicitly points you at a file in one.
 - All tooling lives in `startup-analysis/` (the folder that holds this prompt),
   inside `~/src/mendrugo/crema-999`. Put sources in `startup-analysis/src/`,
-  setup definitions in `startup-analysis/setups/`, and session output in
-  `startup-analysis/sessions/<yyyyMMdd-HHmmss>-<A>-vs-<B>/`.
+  setup definitions in `startup-analysis/setups/`, and every generated artifact
+  under `startup-analysis/target/` (add it to `.gitignore`):
+  - session output: `target/sessions/<yyyyMMdd-HHmmss>-<A>-vs-<B>/`
+  - cached Crema builds: `target/libjvm-cache/<setup>/<key>/`
+  - vendored or downloaded tools: `target/tools/`
+- **Launcher script.** The user must never have to type JVM flags. Provide an
+  executable `startup-analysis/analyze` wrapper that runs the orchestrator with
+  every JVM parameter it needs already included (for example `--add-opens`,
+  `--enable-native-access`, `--source 25`, `-Xmx`, and the source path). Usage
+  is then `./analyze <command> [args]`. If the orchestrator later needs a new
+  flag, add it to the wrapper, not to the documentation.
 - Write anything beyond trivial glue in **Java** (JDK 25). Use single-file
   source-launcher programs (`java Foo.java ...`), with helper classes where
   needed, and no build tool unless one is clearly required. Bash is fine for
@@ -69,16 +78,8 @@ so anyone can run it again with one command.
 - Hardware: always detect it at run time (`lscpu`, `/proc/cpuinfo`). The current
   machine is an **AMD Ryzen Threadripper 3970X (Zen 2, family 17h)** with 32 cores,
   about 69 GB RAM, Fedora and kernel 7.x.
-- **Execution environment:** usually an **incus container** (LXC). Observed so far
-  in this container:
-  - Core PMU counters work (`cycles`, `instructions`, `stalled-cycles-frontend`).
-  - AMD IBS works (`ibs_op//`).
-  - `perf_event_paranoid=-1`.
-  - `/sys/kernel/tracing` is **not accessible, even with sudo**, so there are no
-    `syscalls:*`, `sched:*`, `exceptions:*` or `syscalls`-based `perf trace`
-    tracepoints.
-
-  Don't take this list as complete. Verify it (see §3).
+- **Execution environment:** don't assume what it is (bare metal, VM or
+  container). The capability check in §3 finds out what works.
 
 ## 2. Comparing two setups (A vs B)
 
@@ -101,8 +102,8 @@ Make this easy to use:
 
   Ship ready-made files for `hotspot`, `crema-baseline`, `crema-full` and
   `crema-minimal-init`. Adding a new setup should mean copying one file.
-- **CLI**, for example:
-  - `java src/StartupAnalyzer.java compare crema-full hotspot [--quick] [--cold]`
+- **CLI** (through the `./analyze` wrapper from §0), for example:
+  - `./analyze compare crema-full hotspot [--quick] [--cold]`
   - `... list-setups`
   - `... check`
   - `... prepare <setup>`
@@ -112,29 +113,48 @@ Make this easy to use:
 - **Two Crema `libjvm.so` builds side by side.** The build scripts overwrite
   `$GRAALVM_HOME/lib/svm/libjvm.so`, so `prepare` must keep each build's output
   in a cache, keyed by setup, script hash and graal commit:
-  `startup-analysis/libjvm-cache/<setup>/<key>/libjvm.so` plus its `.debug` file.
-  It must also give each setup its own GraalVM home in which only `lib/svm/libjvm.so`
-  (and its debuginfo) differ. Use a cheap overlay such as `cp -a --reflink=auto`
-  (the filesystem is btrfs) or hardlinks. First check the sources for a supported
-  way to point `java -svm` or native-image `-o` at a different library, and use it
-  if one exists. Reuse cached builds, and only rebuild when the key changes (after
-  asking, see §0).
+  `startup-analysis/target/libjvm-cache/<setup>/<key>/libjvm.so`, plus its
+  `.debug` file and a `build.properties` (script, flags, graal commit, build-id,
+  size, date). After caching, restore the original `$GRAALVM_HOME/lib/svm/libjvm.so`
+  so the shared GraalVM home is left as it was. Reuse cached builds, and only
+  rebuild when the key changes (after asking, see §0).
+  - First check the sources for a supported way to point `java -svm` (or
+    native-image `-o`) at a different library. If one exists, use it and skip
+    the per-setup homes.
+  - Otherwise each Crema setup gets a **throwaway GraalVM home** in temporary
+    space, in which only `lib/svm/libjvm.so` and its debuginfo differ, linked from
+    the cache. Put it under
+    `${TMPDIR:-/var/tmp}/crema-startup-analysis-$USER/<session>/<setup>-home/`.
+    - It must be on the **same filesystem** as the source home and the cache, so
+      that `cp -a --reflink=always` or hardlinks are nearly free. Check with
+      `stat -f`. If `/tmp` is a tmpfs, use `/var/tmp` instead.
+    - Never replace files in the original home inside the overlay. Break the link
+      for anything you change.
+    - Make sure the launcher doesn't resolve its symlinks back to the original
+      home: verify it with `-XshowSettings:properties` or `/proc/<pid>/maps`, and
+      confirm the mapped `libjvm.so` is the cached one by its build-id.
+    - Delete the homes when the session ends (`--keep-homes` keeps them for
+      debugging), and have `./analyze clean` remove stale ones.
+    - Record each home's path in the session metadata.
 - **Fairness:** interleave the A and B runs (ABAB…), never all of A followed by
   all of B. Use identical pinning, warm-up and environment for both. Record the
   exact command line, build key, `libjvm.so` size and build-id for each setup.
 
-## 3. Sanity check first, and move to a VM if needed
+## 3. Sanity check first
 
-Before **any** profiling, `check` must confirm that every metric the session needs
-can actually be captured. Stop as early as possible if they can't.
+Before **any** build or profiling run, `./analyze check` (which `compare` also
+runs) must confirm that every tool and metric the session needs works **on this
+architecture**, in whatever environment this is. Stop as early as possible if
+something doesn't.
 
 1. **Probe each capability with a tiny real test**, not just by reading
    `perf list`. For example run `perf stat -e <ev> -- true`, a 0.1 s
    `perf record`, then `perf script`, and check that samples or values are
    non-zero. Check:
-   - core PMU events, each event group from §5, and `-M` metric groups
-   - IBS op/fetch
-   - uncore PMUs (`amd_l3`, `amd_df`)
+   - the core PMU events that §5 requires for the detected vendor, each event
+     group, and the `-M` metric groups
+   - on AMD: IBS op/fetch and the uncore PMUs (`amd_l3`, `amd_df`); on Intel:
+     the topdown events and `toplev`
    - `perf record --call-graph=dwarf` producing symbolized stacks into
      `libjvm.so` and into its debuginfo
    - software events: `page-faults` with `-d` (data address), `major-faults`,
@@ -142,7 +162,8 @@ can actually be captured. Stop as early as possible if they can't.
    - `PERF_RECORD_MMAP2` capture (`--show-mmap-events`)
    - tracefs tracepoints: `syscalls:*`, `sched:sched_switch`,
      `exceptions:page_fault_user`, `block:*`
-   - `perf trace`, uprobes on `libjvm.so` symbols, eBPF (`bpftrace`)
+   - `perf trace`, eBPF, `bpftrace`, uprobes and USDT, for **both** runtimes
+     (see §3a)
    - `--control=fifo` support
    - `strace` and ptrace
    - `/proc/<pid>/smaps` readability
@@ -154,24 +175,65 @@ can actually be captured. Stop as early as possible if they can't.
    `page-faults -d` instead of `exceptions:page_fault_user`, or `strace -f -tt -T`
    for syscall markers instead of syscall tracepoints), or missing.
 3. **Decide:**
-   - If everything needed is available, or available through a fallback of equal
-     fidelity, carry on in the container.
-   - If something is missing that a **VM** would provide (typically tracefs
-     tracepoints, uprobes or eBPF), stop **before** spending time on builds or
-     runs. Print the capability matrix, explain what is missing and why it
-     matters, and give step-by-step instructions to recreate the environment as
-     an incus **VM** (`incus launch --vm ...` or the isx equivalent; work out the
-     right command, and don't run anything on the host yourself). Include how to
-     carry over `startup-analysis/`, the libjvm cache and the app, then end with a
-     non-zero exit code. The same `check` must pass in the VM before profiling
-     continues there.
-   - Watch for trade-offs: a KVM guest on Zen 2 may **lose** IBS, uncore PMUs
-     or some core events because of vPMU limits. Only recommend the VM if it
-     gives a **superset** of what matters. Otherwise show both matrices and ask
-     the user whether to split collection across environments (and label every
-     metric with where it came from) or accept reduced coverage.
+   - If everything is available, or available through a fallback of equal
+     fidelity, carry on.
+   - Otherwise stop **before** any build or run. Print the matrix and exit
+     non-zero. For each missing item, say what it's needed for, and give a
+     concrete fix or hint, for example:
+     - "tracefs not accessible / `perf_event_open` denied for this PMU: you
+       might be running in a container. Try a VM or bare metal."
+     - "IBS/uncore PMU missing: you might be in a VM whose virtual PMU doesn't
+       expose them. Try bare metal or a container on the host."
+     - "`perf_event_paranoid` too high: run `sysctl -w ...`"
+     - "bpftrace not installed: run `sudo dnf install bpftrace`"
+
+     Install missing tools yourself (see §0). Only stop for things that can't be
+     fixed from inside this environment.
+   - Provide `--allow-missing=<capability,...>` so a user can knowingly continue
+     with reduced coverage. Label the affected sections of the report as
+     degraded.
 4. Save the matrix as `capabilities.json` in the session and show it in the HTML
    report.
+
+### 3a. uprobes, USDT, eBPF and bpftrace on each runtime
+
+Check these on **both** runtimes and record the results in the matrix. Don't
+assume they work.
+
+- **Crema (`libjvm.so` from native-image):**
+  - Native Image has no USDT/DTrace probes, so check `readelf -n` for `stapsdt`
+    notes.
+  - uprobes depend on the symbols kept by `-H:-DeleteLocalSymbols`. Check
+    whether `perf probe -x libjvm.so --funcs` lists SubstrateVM, interpreter and
+    Ristretto methods. Check that `perf probe` / `bpftrace uprobe:` can attach
+    to a few chosen methods (isolate creation, class definition, interpreter
+    entry, Ristretto compile entry and exit) and that they fire during a real
+    startup.
+  - Return probes (`uretprobe`) can break on code without a standard frame
+    layout, so verify them separately.
+  - Measure how much each probe slows startup.
+- **HotSpot:**
+  - Find out whether this build was configured with `--enable-dtrace` by checking
+    `readelf -n lib/server/libjvm.so` for `hotspot`/`hs_private` providers. A
+    first look at this Fedora build only showed libstdc++ probes
+    (`throw`/`catch`/`unwind`), which suggests it doesn't have them.
+  - If they are present, use `class__loaded`, `method__compile__begin/end` and
+    `gc__begin/end` (some need `-XX:+ExtendedDTraceProbes`).
+  - If not, check uprobes on exported or local `libjvm.so` symbols, using the
+    debuginfo package if available (`dnf debuginfo-install`).
+- **eBPF and bpftrace in general:** check the BPF syscall, BTF
+  (`/sys/kernel/btf/vmlinux`), kprobes and tracefs. Containers often block all of
+  these.
+- **Alternatives when something is missing:** use **equivalent** markers instead
+  and record which ones were used:
+  - JFR for HotSpot (class loading, compilation, GC, with `jdk.*` events'
+    timestamps converted to `CLOCK_MONOTONIC`)
+  - `-Xlog:class+load,jit+compilation,gc*,startuptime` with `uptime` decorations
+  - Crema, interpreter or Ristretto tracing options found in the sources
+  - `strace -f -tt -T -e` for syscall markers in a separate run
+  - perf software events with stacks
+  - sampling-based inference (the time range in which samples for symbol X
+    appear)
 
 ## 4. Definition of "startup", and best practices for runs lasting only seconds
 
@@ -362,8 +424,8 @@ that time range with a flame graph**.
      a flame graph).
 2. The likely best answer is the self-contained custom view as the primary report,
    plus one-click "open in Firefox Profiler / Perfetto" exports for deeper digging,
-   served from a local HTTP server that `report --serve` starts. Confirm this or
-   argue for something else.
+   served from a local HTTP server that `./analyze report --serve` starts. Confirm
+   this or argue for something else.
 3. **All post-processing is local:** parse `perf script` (and IBS fields)
    in Java, symbolize with the local debuginfo, fold stacks, downsample timelines,
    and compute deltas, before any of it goes into the HTML. No data leaves the
@@ -372,9 +434,41 @@ that time range with a flame graph**.
 
 ## 9. The session output: an interactive HTML report
 
-`sessions/<ts>-<A>-vs-<B>/index.html`, plus its vendored assets and data files,
-must open offline or through `report --serve`. It should look polished and
-modern, have a summary first, and support light/dark themes. It contains:
+`target/sessions/<ts>-<A>-vs-<B>/index.html`, plus its vendored assets and data
+files. It should look polished and modern, have a summary first, and support
+light/dark themes.
+
+**It must be viewable on a Mac desktop.** The profiling machine is a remote Linux
+box, and the user reads reports on macOS (Safari, Chrome or Firefox).
+
+- **Self-contained folder:** the whole session directory is portable and has no
+  absolute paths. The main report works when opened straight from disk
+  (`file://`), which means no `fetch()` of local JSON (embed data as JS files or
+  inline it) and no CDN or network access.
+- **Packaging:** `./analyze package <session>` writes
+  `target/sessions/<session>.tar.zst`, plus a `.zip` for Finder.
+- **`VIEWING-ON-MAC.md`** goes next to `index.html`, and the report also links to
+  it. It gives copy-pasteable steps for:
+  1. Copying the session to the Mac, for example
+     `rsync -avz <host>:<path>/target/sessions/<session> ~/crema-sessions/` or
+     `scp` of the archive, then `open ~/crema-sessions/<session>/index.html`.
+  2. Any part that needs HTTP (for example the Firefox Profiler or Perfetto
+     exports). Do the local setup **inside a Nix shell on the Mac**, using a
+     `shell.nix` / `flake.nix` that ships in the session, for example `nix-shell`
+     or `nix develop`, then a single serve command. It provides the static
+     server (for example `python3 -m http.server` or `miniserve`) and a locally
+     built or pinned **Firefox Profiler** and **Perfetto UI**, served from
+     `localhost`, so no data goes to public sites. Give the exact URLs to open
+     (for example the profiler's `/from-url/<encoded localhost URL>` and Perfetto's
+     `?url=` deep links) and the CORS headers they need.
+  3. An alternative without copying: SSH port-forwarding
+     (`ssh -L 8000:localhost:8000 <host>`) to `./analyze report --serve` on the
+     Linux box.
+- Test that `index.html` loads from `file://` with no console errors, for example
+  with a headless Chromium on the Linux box, and say what you couldn't verify for
+  macOS.
+
+It contains:
 
 1. **Summary**:
    - A vs B startup time (median and spread)
@@ -382,7 +476,7 @@ modern, have a summary first, and support light/dark themes. It contains:
    - the top 3–5 time bottlenecks and top 3–5 RSS contributors, each with
      confidence, evidence links, estimated gain and the next experiment to try
 2. **Setups**: commands, build keys, environment and pinning, and the
-   capability matrix (with the reason for container vs VM).
+   capability matrix (with any degraded areas and hints).
 3. **Startup time**: distributions (box/violin plots per setup, warm and cold),
    and the profiler-overhead table.
 4. **Timeline explorer**, as described in §8, with A and B aligned and phases
