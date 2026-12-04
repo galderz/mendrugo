@@ -80,14 +80,16 @@ with one command.
     once at the **start of every session**.
   - `sudo benchctl clocks base`: sets the CPU to its normal or optimal frequency.
   - `sudo benchctl clocks lowest`: sets the lowest possible CPU frequency.
-  - `benchctl run [-C FILE]... [-e VAR=VALUE]... [--] COMMAND [ARGS...]`: runs a
+  - `benchctl run [-e VAR=VALUE]... [--] COMMAND [ARGS...]`: runs a
     command pinned to one NUMA node (6 cores). **Every Crema run must go through
     it**, whether measured, profiled, traced, or part of the sanity check, and
     the profiler goes *inside* it, for example:
     - `benchctl run -- perf stat ... -- $HOME_UNDER_TEST/bin/java -svm -jar ...`
     - `benchctl run -e VAR=VALUE -- java -svm -agentpath:...`
 
-    Pass environment variables with `-e`, not with an `env` prefix.
+    Pass environment variables with `-e`, not with an `env` prefix. Ignore
+    `benchctl run`'s `-C` flag: it is not a configuration file, and it isn't
+    relevant here because the orchestrator controls cold-cache runs itself (§5).
   - **Don't do any pinning yourself.** No `taskset`, `numactl` or `cset`:
     `benchctl` handles it. The orchestrator and the `/hello` poller run outside
     `benchctl run`.
@@ -126,7 +128,6 @@ with one command.
     `libjvm.path=` for a prebuilt library
   - `jvm.args=`, `app.args=`
   - `env.*=` (passed through `benchctl run -e`)
-  - optionally `benchctl.config=` (passed as `-C`)
 
   Ship `crema-baseline`, `crema-full` and `crema-minimal-init`. Adding a new setup
   should mean copying one file.
@@ -172,28 +173,36 @@ and Ctrl-C (use try/finally and a shutdown hook).
 1. `sudo benchctl apply base`
 2. `check`: the sanity checks in §4. Stop early on failure.
 3. `prepare`: build (only if not cached) and create the home under test.
-4. `sudo benchctl clocks base`, then:
+4. **Base clocks** (`sudo benchctl clocks base`): the *measurement* stage.
    - **Overview with `time`** (§6)
-   - **Startup-time distribution** (§5)
-   - **TMA** (§7)
-   - **Sampling the bottleneck event** with perf and async-profiler (§7)
+   - **Startup-time distribution** (§5), including RSS over time (§9.2)
+   - **TMA** (§7, steps 1–4)
+5. **Lowest clocks** (`sudo benchctl clocks lowest`): the *detail* stage. A
+   slower CPU gives more samples and events per unit of work, so more detail.
+   - **Sampling the bottleneck event** with perf and async-profiler (§7, steps 5–6)
    - **Crema attribution sampling** (§8)
-5. `sudo benchctl clocks lowest`, then **tracing**: syscalls and phase markers,
-   page-fault and mmap/madvise tracing for RSS, context switches and off-CPU,
-   uprobes, and Ristretto or class-loading trace logs (§8, §9).
+   - **Tracing**: syscalls and phase markers, page-fault and mmap/madvise tracing
+     for RSS, context switches and off-CPU, uprobes, and Ristretto or
+     class-loading trace logs (§8, §9)
 6. `sudo benchctl clocks base`
 7. Post-processing and the HTML report (§10, §11).
 
 Rules for the stages:
 
-- **What "tracing" means here:** recording individual events (tracepoints,
-  `strace`, uprobes/bpftrace, `perf record -e page-faults -c 1`, `perf trace`,
-  verbose VM logs). Counting and sampling (`time`, `perf stat`, TMA, `perf record`
-  with frequency sampling, async-profiler) always run at **base** clocks.
-- Times from the **lowest-clock** runs are only good for ordering, attribution and
-  relative proportions. Never report them as startup durations, and label them
-  as low-clock in the report. To align them with the base-clock timeline,
-  normalise each one by its own phase markers.
+- **Base clocks** are for anything that produces durations or ratios that get
+  reported: `time`, the startup-time distribution, `perf stat` / TMA / `toplev`.
+- **Lowest clocks** are for anything that attributes cost to code, data or
+  events: the bottleneck-event sampling (perf and async-profiler), Crema
+  attribution sampling, and all tracing (tracepoints, `strace`, uprobes/bpftrace,
+  `perf record -e page-faults -c 1`, `perf trace`, verbose VM logs).
+- Data from **lowest-clock** runs is only good for attribution, ordering and
+  relative proportions. Never report its times as startup durations, and label
+  it as low-clock in the report. To align it with the base-clock timeline,
+  normalise each run by its own phase markers.
+- Lowering the clocks doesn't slow everything evenly (I/O, page-cache and
+  memory latency don't scale with core frequency). When the hot spots at lowest
+  clocks clearly differ from what base-clock TMA suggests, say so in the report.
+  If needed, confirm with a short base-clock `perf record` of the same event.
 
 ## 4. Sanity checks, always inside `benchctl run`
 
@@ -366,7 +375,7 @@ responsible.
 
    Look up the **raw encoding** with `perf list --details`, or `perf stat -vv`
    (`event=0x..,umask=0x..` becomes raw `rUUEE`), and record it.
-5. **Sample that counter with both tools**, at base clocks:
+5. **Sample that counter with both tools**, at **lowest** clocks (§3):
    - **perf:** `benchctl run -- perf record -e <event>:pp -c <period>
      --call-graph=dwarf,<size> -k CLOCK_MONOTONIC -- ...`.
      - Use PEBS `:pp` where the event supports it, so the attributed instruction
@@ -389,9 +398,13 @@ responsible.
 
 ## 8. Crema-specific attribution
 
-Using base-clock samples (CPU cycles with perf and async-profiler `cpu`/`cycles`
-JFR, plus the bottleneck-event samples from §7), split startup time, both CPU
-and wall, into:
+Using **lowest-clock** samples (CPU cycles with perf and async-profiler
+`cpu`/`cycles` JFR, plus the bottleneck-event samples from §7), split startup
+time into the categories below. Report each category as a *share* of samples and
+of wall time. Convert to absolute time only through the base-clock startup
+distribution, and label the result as an estimate.
+
+The categories:
 
 - **AOT-compiled code** in `libjvm.so`, split into JDK, Quarkus framework and
   SubstrateVM runtime
@@ -431,7 +444,8 @@ be good candidates to preserve at build time.
    Report Rss, Pss, Private/Shared Clean/Dirty, Anonymous and AnonHugePages.
    Identify anonymous regions using the SubstrateVM sources.
 2. **Growth over time:** RSS (anon, file, shmem) against time, by sampling
-   `smaps_rollup` every 5–10 ms in a base-clock run, with phase markers.
+   `smaps_rollup` every 5–10 ms during the base-clock distribution runs (so no
+   extra runs are needed), with phase markers.
 3. **Attribution**, in the tracing stage at lowest clocks, launching the target
    under perf inside `benchctl run`:
    - Record `page-faults -c 1 -d` with `--call-graph=dwarf`, or
@@ -547,12 +561,13 @@ It contains:
    - how long each step took
 3. **Startup time**: distribution (box/violin plots, warm and optionally cold),
    per-thread CPU, and the profiler-overhead table.
-4. **Timeline explorer**, as described in §10, with phases shaded and low-clock
-   tracing data clearly labelled.
+4. **Timeline explorer**, as described in §10, with phases shaded. Each track
+   shows which clocks it was captured at: base for counters and TMA, lowest for
+   samples and traces.
 5. **TMA**: the top-down tree (L1 → drilled levels) per phase and per thread,
    showing the path taken through the tree and the chosen bottleneck counter or
    counters with their raw encoding.
-6. **Bottleneck sampling**: flame graphs and top symbols for the bottleneck
+6. **Bottleneck sampling** (lowest clocks): flame graphs and top symbols for the bottleneck
    event, from both perf and async-profiler side by side, with method and line
    detail from JFR and annotated hot instructions from PEBS.
 7. **Flame graphs**: on-CPU, off-CPU, and page faults, filterable by phase, thread
